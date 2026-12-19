@@ -31,9 +31,10 @@ import tsuki.util.mapToSet
 import tsuki.util.parseHtml
 import tsuki.util.parseSafe
 import tsuki.util.selectFirstOrThrow
-import tsuki.util.rateLimit
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import okhttp3.HttpUrl
@@ -53,20 +54,28 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
     override val authUrl: String
         get() = "https://$domain"
 
-    override val webClient by lazy {
-        OkHttpWebClient(
-            context.httpClient.newBuilder()
-                .rateLimit(1, 4.seconds)
-                .build(),
-            source,
-        )
+    override val webClient by lazy { OkHttpWebClient(context.httpClient, source) }
+
+    // Tsuki's rateLimit rejects bursts. Queue the follow-up chapter request instead.
+    private val requestGate = Mutex()
+    private var lastStartNanos: Long? = null
+
+    private suspend fun pacedGet(url: String) = pacedGet(url.toHttpUrl())
+
+    private suspend fun pacedGet(url: HttpUrl) = requestGate.withLock {
+        lastStartNanos?.let { start ->
+            val remaining = 4_000_000_000L - (System.nanoTime() - start)
+            if (remaining > 0) delay((remaining + 999_999L) / 1_000_000L)
+        }
+        lastStartNanos = System.nanoTime()
+        webClient.httpGet(url)
     }
 
     override suspend fun isAuthorized(): Boolean =
         context.cookieJar.getCookies(domain).any { it.name == "access_token" }
 
     override suspend fun getUsername(): String {
-        return webClient.httpGet("https://$domain/users/me/profiles")
+        return pacedGet("https://$domain/users/me/profiles")
             .parseHtml()
             .selectFirstOrThrow("div:has(section > .avatar) .text-4xl")
             .text()
@@ -95,7 +104,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
         )
 
     override suspend fun getFilterOptions(): MangaListFilterOptions {
-        val document = webClient.httpGet("https://$domain/search")
+        val document = pacedGet("https://$domain/search")
             .parseHtml()
 
         val tags = document.select("section[x-show=show_filter] div:contains(tags) fieldset label").mapToSet {
@@ -204,7 +213,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
             addQueryParameter("display_mode", "Full Display")
         }.build()
 
-        val document = webClient.httpGet(url).parseHtml()
+        val document = pacedGet(url).parseHtml()
 
         return document.select("article:has(section)").map { element ->
             val mangaId = element.selectFirstOrThrow("a")
@@ -256,7 +265,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
     }
 
     override suspend fun getDetails(manga: Manga): Manga = coroutineScope {
-        val document = webClient.httpGet("https://$domain/series/${manga.url}")
+        val document = pacedGet("https://$domain/series/${manga.url}")
             .parseHtml()
 
         val chapters = async { getChapters(manga.url, document) }
@@ -325,7 +334,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
 
     private suspend fun getChapters(mangaId: String, mangaDocument: Document): List<MangaChapter> {
         val document = if (mangaDocument.selectFirst("#chapter-list > button[hx-get*=full-chapter-list]") != null) {
-            webClient.httpGet("https://$domain/series/$mangaId/full-chapter-list").parseHtml()
+            pacedGet("https://$domain/series/$mangaId/full-chapter-list").parseHtml()
         } else {
             mangaDocument
         }
@@ -370,7 +379,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
             addQueryParameter("reading_style", "long_strip")
         }.build()
 
-        val document = webClient.httpGet(url).parseHtml()
+        val document = pacedGet(url).parseHtml()
 
         return document.select("section[x-data~=scroll] > img").map { element ->
             val pageUrl = element.attrAsAbsoluteUrl("src")
