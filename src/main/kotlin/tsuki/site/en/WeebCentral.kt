@@ -56,19 +56,25 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
 
     override val webClient by lazy { OkHttpWebClient(context.httpClient, source) }
 
-    // Tsuki's rateLimit rejects bursts. Queue the follow-up chapter request instead.
+    // Allow short browsing bursts within the original five-per-15-second budget.
     private val requestGate = Mutex()
-    private var lastStartNanos: Long? = null
+    private val starts = java.util.ArrayDeque<Long>(5)
 
     private suspend fun pacedGet(url: String) = pacedGet(url.toHttpUrl())
 
-    private suspend fun pacedGet(url: HttpUrl) = requestGate.withLock {
-        lastStartNanos?.let { start ->
-            val remaining = 4_000_000_000L - (System.nanoTime() - start)
-            if (remaining > 0) delay((remaining + 999_999L) / 1_000_000L)
+    private suspend fun pacedGet(url: HttpUrl): okhttp3.Response {
+        requestGate.withLock {
+            while (starts.size >= 5) {
+                val remaining = 15_000_000_000L - (System.nanoTime() - starts.getFirst())
+                if (remaining <= 0L) {
+                    starts.removeFirst()
+                } else {
+                    delay((remaining + 999_999L) / 1_000_000L)
+                }
+            }
+            starts.addLast(System.nanoTime())
         }
-        lastStartNanos = System.nanoTime()
-        webClient.httpGet(url)
+        return webClient.httpGet(url)
     }
 
     override suspend fun isAuthorized(): Boolean =
