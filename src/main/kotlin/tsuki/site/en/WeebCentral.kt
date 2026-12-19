@@ -28,7 +28,6 @@ import tsuki.util.generateUid
 import tsuki.util.getCookies
 import tsuki.util.mapChapters
 import tsuki.util.mapToSet
-import tsuki.util.nullIfEmpty
 import tsuki.util.parseHtml
 import tsuki.util.parseSafe
 import tsuki.util.selectFirstOrThrow
@@ -57,7 +56,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
     override val webClient by lazy {
         OkHttpWebClient(
             context.httpClient.newBuilder()
-                .rateLimit(5, 15.seconds)
+                .rateLimit(1, 4.seconds)
                 .build(),
             source,
         )
@@ -212,7 +211,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
                 .attrAsAbsoluteUrl("href")
                 .toHttpUrl()
                 .pathSegments[1]
-            val author = document.select("div:contains(author) a").eachText().joinToString().nullIfEmpty()
+            val authors = element.select("div:contains(author) a").eachText().filter { it.isNotBlank() }.toSet()
             val title =
                 element.selectFirst("div.text-ellipsis.truncate.text-white.text-center.text-lg.z-20.w-\\[90\\%\\]")
                     ?.text()
@@ -241,14 +240,14 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
                         )
                     }
                     .orEmpty(),
-                state = when (document.selectFirst("div:contains(status) span")?.text()) {
+                state = when (element.selectFirst("div:contains(status) span")?.text()) {
                     "Ongoing" -> MangaState.ONGOING
                     "Complete" -> MangaState.FINISHED
                     "Canceled" -> MangaState.ABANDONED
                     "Hiatus" -> MangaState.PAUSED
                     else -> null
                 },
-                authors = setOfNotNull(author),
+                authors = authors,
                 largeCoverUrl = null,
                 chapters = null,
                 source = source,
@@ -264,8 +263,8 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
 
         val sectionLeft = document.select("section[x-data] > section")[0]
         val sectionRight = document.select("section[x-data] > section")[1]
-        val author = sectionLeft.select("ul > li:has(strong:contains(Author)) > span > a")
-            .eachText().joinToString()
+        val authors = sectionLeft.select("ul > li:has(strong:contains(Author)) > span > a")
+            .eachText().filter { it.isNotBlank() }.toSet()
 
         manga.copy(
             title = sectionRight.selectFirstOrThrow("h1").text(),
@@ -293,7 +292,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
                 "Hiatus" -> MangaState.PAUSED
                 else -> null
             },
-            authors = setOf(author),
+            authors = authors,
             description = Element("div").also { desc ->
                 sectionRight.selectFirst("li:has(strong:contains(Description)) > p")?.let {
                     desc.appendChild(it)
