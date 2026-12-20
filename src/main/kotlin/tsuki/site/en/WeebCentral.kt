@@ -54,7 +54,72 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
     override val authUrl: String
         get() = "https://$domain"
 
-    override val webClient by lazy { OkHttpWebClient(context.httpClient, source) }
+    private val cooldown = java.util.concurrent.atomic.AtomicLong(0L)
+
+    override val webClient by lazy {
+        val client = context.httpClient.newBuilder().addInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.code == 429) {
+                val hint = response.header("Retry-After")
+                val waitMs = when {
+                    hint == null -> 15_000L
+                    hint.trim().toLongOrNull() != null ->
+                        hint.trim().toLong().coerceIn(1L, 86_400L) * 1000L
+                    else -> response.headers.getDate("Retry-After")?.let {
+                        (it.time - System.currentTimeMillis()).coerceAtLeast(1000L)
+                    } ?: 15_000L
+                }
+                val until = System.currentTimeMillis() + waitMs
+                synchronized(cooldown) { cooldown.set(maxOf(cooldown.get(), until)) }
+            }
+            response
+        }.build()
+        OkHttpWebClient(client, source)
+    }
+
+    // Keep only parsed results in memory. A per-key lock lets unrelated titles
+    // load concurrently and makes repeated taps share the first successful load.
+    private class Recent<T : Any>(private val capacity: Int, private val ttlSeconds: Long) {
+        private class Slot<T> {
+            val gate = Mutex()
+            var value: T? = null
+            var saved = 0L
+        }
+        private val entries = java.util.LinkedHashMap<String, Slot<T>>(16, 0.75f, true)
+        private var session: String? = null
+
+        suspend fun get(key: String, account: String?, load: suspend () -> T): T {
+            val slot = synchronized(entries) {
+                if (account != session) {
+                    entries.clear()
+                    session = account
+                }
+                val result = entries.getOrPut(key) { Slot<T>() }
+                if (entries.size > capacity) entries.remove(entries.keys.first())
+                result
+            }
+            return slot.gate.withLock {
+                val hit = slot.value
+                if (hit != null && System.nanoTime() - slot.saved < ttlSeconds * 1_000_000_000L) {
+                    return@withLock hit
+                }
+                val fresh = load()
+                if (fresh !is Collection<*> || fresh.isNotEmpty()) {
+                    slot.saved = System.nanoTime()
+                    slot.value = fresh
+                }
+                fresh
+            }
+        }
+    }
+
+    private val filters = Recent<MangaListFilterOptions>(1, 1800)
+    private val results = Recent<List<Manga>>(12, 60)
+    private val details = Recent<Manga>(12, 90)
+    private val pages = Recent<List<MangaPage>>(12, 60)
+
+    private suspend fun sessionKey() = context.cookieJar.getCookies(domain)
+        .firstOrNull { it.name == "access_token" }?.value
 
     // Allow short browsing bursts within the original five-per-15-second budget.
     private val requestGate = Mutex()
@@ -63,6 +128,17 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
     private suspend fun pacedGet(url: String) = pacedGet(url.toHttpUrl())
 
     private suspend fun pacedGet(url: HttpUrl): okhttp3.Response {
+        awaitPermit()
+        return try {
+            webClient.httpGet(url)
+        } catch (error: org.jsoup.HttpStatusException) {
+            if (error.statusCode != 429 || cooldown.get() - System.currentTimeMillis() !in 1L..20_000L) throw error
+            awaitPermit()
+            webClient.httpGet(url)
+        }
+    }
+
+    private suspend fun awaitPermit() {
         requestGate.withLock {
             while (starts.size >= 5) {
                 val remaining = 15_000_000_000L - (System.nanoTime() - starts.getFirst())
@@ -72,9 +148,14 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
                     delay((remaining + 999_999L) / 1_000_000L)
                 }
             }
+            while (true) {
+                val waitMs = cooldown.get() - System.currentTimeMillis()
+                if (waitMs <= 0) break
+                if (waitMs > 20_000L) throw tsuki.exception.TooManyRequestExceptions("https://$domain", waitMs)
+                delay(waitMs)
+            }
             starts.addLast(System.nanoTime())
         }
-        return webClient.httpGet(url)
     }
 
     override suspend fun isAuthorized(): Boolean =
@@ -109,7 +190,10 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
             isSearchWithFiltersSupported = true,
         )
 
-    override suspend fun getFilterOptions(): MangaListFilterOptions {
+    override suspend fun getFilterOptions(): MangaListFilterOptions =
+        filters.get(domain, sessionKey()) { loadFilters() }
+
+    private suspend fun loadFilters(): MangaListFilterOptions {
         val document = pacedGet("https://$domain/search")
             .parseHtml()
 
@@ -219,6 +303,10 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
             addQueryParameter("display_mode", "Full Display")
         }.build()
 
+        return results.get(url.toString(), sessionKey()) { loadResults(url) }
+    }
+
+    private suspend fun loadResults(url: HttpUrl): List<Manga> {
         val document = pacedGet(url).parseHtml()
 
         return document.select("article:has(section)").map { element ->
@@ -270,7 +358,10 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
         }
     }
 
-    override suspend fun getDetails(manga: Manga): Manga = coroutineScope {
+    override suspend fun getDetails(manga: Manga): Manga =
+        details.get("$domain/series/${manga.url}", sessionKey()) { loadDetails(manga) }
+
+    private suspend fun loadDetails(manga: Manga): Manga = coroutineScope {
         val document = pacedGet("https://$domain/series/${manga.url}")
             .parseHtml()
 
@@ -345,6 +436,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
             mangaDocument
         }
 
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ENGLISH)
         return document.select("div[x-data] > a").mapChapters(reversed = true) { i, element ->
             val chapterId = element.attrAsAbsoluteUrl("href")
                 .toHttpUrl()
@@ -374,9 +466,10 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
         }
     }
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ENGLISH)
+    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> =
+        pages.get("$domain/chapters/${chapter.url}", sessionKey()) { loadPages(chapter) }
 
-    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
+    private suspend fun loadPages(chapter: MangaChapter): List<MangaPage> {
         val url = "https://$domain".toHttpUrl().newBuilder().apply {
             addPathSegment("chapters")
             addPathSegment(chapter.url)
