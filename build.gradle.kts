@@ -1,3 +1,4 @@
+import java.util.Properties
 import tasks.ReportGenerateTask
 import tasks.DexPluginTask
 
@@ -66,6 +67,18 @@ dependencies {
     api(libs.tsuki)
     api(libs.jsoup)
 
+    // WebView is supplied by the phone. Use the SDK already required by DexPluginTask.
+    val sdk = Properties().apply {
+        val local = rootProject.file("local.properties")
+        if (local.isFile) local.inputStream().use { load(it) }
+    }.getProperty("sdk.dir") ?: System.getenv("ANDROID_HOME")
+    if (sdk != null) {
+        val platform = file(sdk).resolve("platforms").listFiles()
+            ?.filter { it.resolve("android.jar").isFile }
+            ?.maxByOrNull { it.name }
+        if (platform != null) compileOnly(files(platform.resolve("android.jar")))
+    }
+
     ksp(project(":plugins-ksp"))
 
     testImplementation(libs.junit.api)
@@ -77,7 +90,7 @@ dependencies {
 
 tasks.register("buildJar") {
     description = "Build all sources to a JAR file"
-    dependsOn("dexJar")
+    dependsOn("test", "dexJar")
 }
 
 tasks.register<DexPluginTask>("dexJar") {

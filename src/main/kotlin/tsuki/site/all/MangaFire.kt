@@ -31,6 +31,7 @@ import tsuki.util.nullIfEmpty
 
 import okhttp3.Interceptor
 import org.jsoup.Jsoup
+import org.jsoup.HttpStatusException
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
@@ -272,7 +273,9 @@ internal abstract class MangaFireParser(
     context: MangaLoaderContext,
     source: MangaParserSource,
     private val siteLang: String,
-) : PagedMangaParser(context, source, 50), Interceptor, MangaParserAuthProvider {
+) : PagedMangaParser(context, source, if (siteLang == "en") MangaFireBrowse.PAGE_SIZE else 50), Interceptor, MangaParserAuthProvider {
+
+    @Volatile private var useBrowsePage = false
 
     override val configKeyDomain = ConfigKey.Domain("mangafire.to")
 
@@ -482,7 +485,10 @@ internal abstract class MangaFireParser(
         }
         sortParam?.let { (field, dir) -> urlBuilder.addQueryParameter("order[$field]", dir) }
 
-        val url = urlBuilder.build().toString()
+        val request = urlBuilder.build()
+        val url = request.toString()
+        val canBrowse = siteLang == "en" && domain == "mangafire.to"
+        if (canBrowse && useBrowsePage) return browse(request, page)
 
         try {
             val response = apiGetJsonWithRetry(url)
@@ -526,8 +532,45 @@ internal abstract class MangaFireParser(
             throw e
         } catch (e: ParseException) {
             throw e
+        } catch (e: HttpStatusException) {
+            if (canBrowse && e.statusCode == 403) {
+                // Stick with the same page size and avoid further denied calls during scrolling.
+                useBrowsePage = true
+                return browse(request, page)
+            }
+            throw ParseException("Could not load MangaFire list (HTTP ${e.statusCode})", url, e)
         } catch (e: Exception) {
             throw ParseException("Failed to load list page: ${e.message}", url, e)
+        }
+    }
+
+    private suspend fun browse(request: okhttp3.HttpUrl, page: Int): List<Manga> {
+        val publicPage = MangaFireBrowse.url(request)
+        val rows = try {
+            MangaFireWebCatalogue.load(context, publicPage, page)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw ParseException("Could not load the MangaFire catalogue in Android WebView", publicPage.toString(), e)
+        } catch (e: LinkageError) {
+            throw ParseException("Android WebView is unavailable", publicPage.toString(), e)
+        } ?: throw ParseException("Open MangaFire Browse in your browser to check site access", publicPage.toString())
+        return rows.map { row ->
+            Manga(
+                id = generateUid(row.path),
+                url = row.path,
+                publicUrl = "https://$domain${row.path}",
+                title = row.title,
+                coverUrl = row.poster,
+                source = source,
+                altTitles = emptySet(),
+                largeCoverUrl = null,
+                authors = emptySet(),
+                contentRating = null,
+                rating = RATING_UNKNOWN,
+                state = null,
+                tags = emptySet(),
+            )
         }
     }
 
@@ -598,6 +641,9 @@ internal abstract class MangaFireParser(
         } catch (e: ParseException) {
             throw e
         } catch (e: Exception) {
+            if (siteLang == "en" && e is HttpStatusException && e.statusCode == 403) {
+                throw ParseException("MangaFire denied title access. Open the title in your browser.", manga.publicUrl)
+            }
             throw ParseException("Failed to load details: ${e.message}", detailsUrl, e)
         }
 
