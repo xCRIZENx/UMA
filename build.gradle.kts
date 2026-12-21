@@ -53,6 +53,21 @@ publishing {
     }
 }
 
+// Keep the SDK's org.json and other bundled JVM packages off the compile classpath.
+val webViewApi = tasks.register<Jar>("webViewApi") {
+    archiveFileName.set("webview-compile-only.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("sdk-stubs"))
+    val sdk = Properties().apply {
+        val local = rootProject.file("local.properties")
+        if (local.isFile) local.inputStream().use { load(it) }
+    }.getProperty("sdk.dir") ?: System.getenv("ANDROID_HOME")
+        ?: error("Set sdk.dir or ANDROID_HOME to the Android SDK used by dexJar")
+    val platform = file(sdk).resolve("platforms").listFiles()
+        ?.filter { it.resolve("android.jar").isFile }
+        ?.maxByOrNull { it.name } ?: error("No Android SDK platform installed")
+    from(zipTree(platform.resolve("android.jar"))) { include("android/**") }
+}
+
 dependencies {
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.okhttp)
@@ -67,17 +82,7 @@ dependencies {
     api(libs.tsuki)
     api(libs.jsoup)
 
-    // WebView is supplied by the phone. Use the SDK already required by DexPluginTask.
-    val sdk = Properties().apply {
-        val local = rootProject.file("local.properties")
-        if (local.isFile) local.inputStream().use { load(it) }
-    }.getProperty("sdk.dir") ?: System.getenv("ANDROID_HOME")
-    if (sdk != null) {
-        val platform = file(sdk).resolve("platforms").listFiles()
-            ?.filter { it.resolve("android.jar").isFile }
-            ?.maxByOrNull { it.name }
-        if (platform != null) compileOnly(files(platform.resolve("android.jar")))
-    }
+    compileOnly(files(webViewApi))
 
     ksp(project(":plugins-ksp"))
 

@@ -3,6 +3,7 @@ package tsuki.site.all
 import android.annotation.SuppressLint
 import android.content.Context
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
@@ -47,13 +48,20 @@ internal object MangaFireWebCatalogue {
                             domStorageEnabled = true
                             javaScriptEnabled = true
                         }
+                        var failed = false
                         view.webViewClient = object : WebViewClient() {
+                            override fun onReceivedHttpError(
+                                view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse,
+                            ) {
+                                if (request.isForMainFrame) failed = true
+                            }
+
                             @Deprecated("Required on older Android versions")
                             override fun shouldOverrideUrlLoading(view: WebView, url: String) = true
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
                         }
                         view.loadUrl(url.toString())
-                        poll(view, page)
+                        poll(view, page) { failed }
                     } finally {
                         view.stopLoading()
                         view.destroy()
@@ -63,9 +71,10 @@ internal object MangaFireWebCatalogue {
         }
     }
 
-    private suspend fun poll(view: WebView, page: Int): List<MangaFireBrowse.Row>? {
+    private suspend fun poll(view: WebView, page: Int, failed: () -> Boolean): List<MangaFireBrowse.Row>? {
         while (true) {
             delay(250L)
+            if (failed()) return null
             val raw = suspendCancellableCoroutine<String?> { continuation ->
                 view.evaluateJavascript(RESULTS) { value ->
                     if (continuation.isActive) continuation.resume(value)
